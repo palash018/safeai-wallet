@@ -44,6 +44,26 @@ def error_response(status: int, code: str, message: str):
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}})
 
 
+def validation_message(error: dict) -> str:
+    kind = error["type"]
+    if kind == "json_invalid":
+        return "Request body must contain valid JSON."
+
+    location = error["loc"]
+    field = ".".join(str(part) for part in location[1:]) or "Request body"
+    if kind == "missing":
+        return f"{field} is required."
+    if kind == "extra_forbidden":
+        return f"{field} is not an allowed field."
+    if field == "amount_paise":
+        return f"amount_paise must be a whole number between 1 and {MAX_AMOUNT_PAISE}."
+    if kind in {"uuid_type", "uuid_parsing"}:
+        return f"{field} must be a valid UUID."
+    if field == "Request body":
+        return "Request body must be a JSON object."
+    return f"{field} is invalid."
+
+
 def create_app(database: Path = Path("wallet.sqlite3")) -> FastAPI:
     wallet = Wallet(database)
 
@@ -60,8 +80,9 @@ def create_app(database: Path = Path("wallet.sqlite3")) -> FastAPI:
         return JSONResponse(status_code=error.status, content=error.body())
 
     @api.exception_handler(RequestValidationError)
-    async def invalid_request(_request, _error):
-        return error_response(400, "INVALID_REQUEST", "The request contains missing or invalid fields.")
+    async def invalid_request(_request, error: RequestValidationError):
+        message = " ".join(validation_message(issue) for issue in error.errors())
+        return error_response(400, "INVALID_REQUEST", message)
 
     @api.exception_handler(sqlite3.Error)
     async def sqlite_error(_request, error: sqlite3.Error):

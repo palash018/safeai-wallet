@@ -326,3 +326,24 @@ def test_wallet_and_idempotency_survive_app_restart(tmp_path):
         assert_balances(restarted_client, body, 300, 200)
         with closing(connect(database)) as connection:
             assert connection.execute(read_records).fetchall() == expected_records
+
+
+def test_validation_errors_identify_the_wrong_field(wallet):
+    client, _ = wallet
+    account = create_account(client)
+    invalid_amount = client.post(f"/accounts/{account}/deposits", json={"amount_paise": "100"})
+    assert invalid_amount.status_code == 400
+    assert invalid_amount.json() == {
+        "error": {
+            "code": "INVALID_REQUEST",
+            "message": "amount_paise must be a whole number between 1 and 1000000000.",
+        }
+    }
+
+    invalid_account = client.get("/accounts/invalid/balance")
+    assert invalid_account.status_code == 400
+    assert invalid_account.json()["error"]["message"] == "account_id must be a valid UUID."
+
+    missing_amount = client.post(f"/accounts/{account}/deposits", json={})
+    assert missing_amount.status_code == 400
+    assert missing_amount.json()["error"]["message"] == "amount_paise is required."

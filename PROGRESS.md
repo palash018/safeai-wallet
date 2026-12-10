@@ -45,3 +45,10 @@ Full suite    20 passed, 1 warning in 0.94s
 - Added an in-process restart test. The first app creates and funds accounts, then makes a keyed transfer. After that app shuts down, a fresh app opens the same temporary SQLite file with new connections. Recreating the app exercises startup and storage without running a server.
 - Verified the balances and exact transfer record after reopening the database. Replaying the key returned the original response and transfer ID, with both balances unchanged and exactly one transfer record.
 - The full suite passed with the sandbox workaround. Pytest reported 21 passed and one Starlette test-client deprecation warning in 1.03s.
+
+## Step 5 · Run options, validation, and documentation
+
+- Added a `PORT` override to `make run` for machines where the default port 8000 is busy. A Make dry run confirmed the Uvicorn arguments for both the default and an override. The project owner had already verified both Make targets from a fresh clone.
+- Made validation errors identify the field and its expected input while keeping the existing error envelope. Added a test covering a string amount, an invalid account UUID, and a missing amount.
+- Finished the README with run and test instructions, four endpoint examples, design decisions, limitations, and the stopping point. Added [NOTES-frty2.md](NOTES-frty2.md) on duplicate WhatsApp messages and resuming dropped inspection calls.
+- The full suite passed with the sandbox workaround. Pytest reported 22 passed and one Starlette test-client deprecation warning in 1.03s.
