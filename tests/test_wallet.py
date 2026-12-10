@@ -300,3 +300,29 @@ def test_concurrent_transfers_conserve_balances(wallet):
         ).fetchall()
     assert len(records) == expected_successes
     assert set(records) == expected_records
+
+
+def test_wallet_and_idempotency_survive_app_restart(tmp_path):
+    database = tmp_path / "wallet.sqlite3"
+    headers = {"Idempotency-Key": "transfer-before-restart"}
+    with TestClient(create_app(database)) as client:
+        body = transfer_body(client, 200)
+        original = client.post("/transfers", json=body, headers=headers)
+        assert original.status_code == 200
+        saved_response = original.json()
+
+    expected_records = [
+        (saved_response["transfer_id"], body["from_account_id"], body["to_account_id"], 200)
+    ]
+    read_records = "SELECT id, from_account_id, to_account_id, amount_paise FROM transfers"
+    with TestClient(create_app(database)) as restarted_client:
+        assert_balances(restarted_client, body, 300, 200)
+        with closing(connect(database)) as connection:
+            assert connection.execute(read_records).fetchall() == expected_records
+
+        replay = restarted_client.post("/transfers", json=body, headers=headers)
+        assert replay.status_code == 200
+        assert replay.json() == saved_response
+        assert_balances(restarted_client, body, 300, 200)
+        with closing(connect(database)) as connection:
+            assert connection.execute(read_records).fetchall() == expected_records

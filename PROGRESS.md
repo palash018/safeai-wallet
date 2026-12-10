@@ -39,3 +39,9 @@ Broken run 2    1 failed, 1 warning in 0.29s
 Broken run 3    1 failed, 1 warning in 0.29s
 Full suite    20 passed, 1 warning in 0.94s
 ```
+
+## Step 4 · Restart survival
+
+- Added an in-process restart test. The first app creates and funds accounts, then makes a keyed transfer. After that app shuts down, a fresh app opens the same temporary SQLite file with new connections. Recreating the app exercises startup and storage without running a server.
+- Verified the balances and exact transfer record after reopening the database. Replaying the key returned the original response and transfer ID, with both balances unchanged and exactly one transfer record.
+- The full suite passed with the sandbox workaround. Pytest reported 21 passed and one Starlette test-client deprecation warning in 1.03s.
