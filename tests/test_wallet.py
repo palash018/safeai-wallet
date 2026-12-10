@@ -1,3 +1,4 @@
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from threading import Barrier
@@ -240,3 +241,62 @@ def test_key_storage_failure_rolls_back_transfer(wallet):
 
     assert client.post("/transfers", json=body, headers=headers).status_code == 200
     assert_balances(client, body, 300, 200)
+
+
+def test_concurrent_transfers_conserve_balances(wallet):
+    client, database = wallet
+    source = create_account(client)
+    destinations = [create_account(client) for _ in range(8)]
+    amount = 200
+    initial_balance = 500
+    deposit = client.post(
+        f"/accounts/{source}/deposits", json={"amount_paise": initial_balance}
+    )
+    assert deposit.status_code == 200
+    ready = Barrier(len(destinations))
+
+    def transfer(destination):
+        ready.wait(timeout=10)
+        return client.post(
+            "/transfers",
+            json={"from_account_id": source, "to_account_id": destination, "amount_paise": amount},
+        )
+
+    with ThreadPoolExecutor(max_workers=len(destinations)) as pool:
+        responses = list(pool.map(transfer, destinations, timeout=20))
+
+    outcomes = Counter(
+        (response.status_code, response.json().get("error", {}).get("code"))
+        for response in responses
+    )
+    expected_successes = initial_balance // amount
+    assert outcomes == {
+        (200, None): expected_successes,
+        (409, "INSUFFICIENT_FUNDS"): len(destinations) - expected_successes,
+    }
+
+    def balance(account_id):
+        response = client.get(f"/accounts/{account_id}/balance")
+        assert response.status_code == 200
+        return response.json()["balance_paise"]
+
+    source_balance = balance(source)
+    assert source_balance == initial_balance % amount
+    total_balance = source_balance
+    expected_records = set()
+    for destination, response in zip(destinations, responses, strict=True):
+        destination_balance = balance(destination)
+        total_balance += destination_balance
+        if response.status_code == 200:
+            assert destination_balance == amount
+            expected_records.add((response.json()["transfer_id"], source, destination, amount))
+        else:
+            assert destination_balance == 0
+
+    assert total_balance == initial_balance
+    with closing(connect(database)) as connection:
+        records = connection.execute(
+            "SELECT id, from_account_id, to_account_id, amount_paise FROM transfers"
+        ).fetchall()
+    assert len(records) == expected_successes
+    assert set(records) == expected_records
