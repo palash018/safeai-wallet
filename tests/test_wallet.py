@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
@@ -104,3 +106,137 @@ def test_missing_destination_leaves_source_untouched(wallet):
     assert client.get(f"/accounts/{source}/balance").json()["balance_paise"] == 500
     with closing(connect(database)) as connection:
         assert connection.execute("SELECT COUNT(*) FROM transfers").fetchone() == (0,)
+
+
+def test_create_account_replays_same_account(wallet):
+    client, database = wallet
+    headers = {"Idempotency-Key": "create-account"}
+    original = client.post("/accounts", json={}, headers=headers)
+    replay = client.post("/accounts", json={}, headers=headers)
+    assert original.status_code == replay.status_code == 201
+    assert original.json() == replay.json()
+    with closing(connect(database)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM accounts").fetchone() == (1,)
+
+
+def test_deposit_replays_snapshot_and_rejects_different_request(wallet):
+    client, _ = wallet
+    source, other = (create_account(client) for _ in range(2))
+    url = f"/accounts/{source}/deposits"
+    headers = {"Idempotency-Key": "deposit"}
+    original = client.post(url, json={"amount_paise": 500}, headers=headers)
+    assert original.status_code == 200
+    assert client.post(url, json={"amount_paise": 100}).status_code == 200
+    replay = client.post(url, json={"amount_paise": 500}, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json() == original.json() == {"account_id": source, "balance_paise": 500}
+
+    conflicts = (
+        client.post(url, json={"amount_paise": 501}, headers=headers),
+        client.post(f"/accounts/{other}/deposits", json={"amount_paise": 500}, headers=headers),
+        client.post("/accounts", json={}, headers=headers),
+    )
+    for response in conflicts:
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "IDEMPOTENCY_KEY_REUSED"
+    assert client.get(f"/accounts/{source}/balance").json()["balance_paise"] == 600
+    assert client.get(f"/accounts/{other}/balance").json()["balance_paise"] == 0
+
+
+def test_invalid_requests_do_not_reserve_keys(wallet):
+    client, _ = wallet
+    body = transfer_body(client, 200)
+    headers = {"Idempotency-Key": "transfer"}
+    invalid_bodies = (
+        {**body, "amount_paise": "200"},
+        {**body, "to_account_id": body["from_account_id"]},
+    )
+    for invalid_body in invalid_bodies:
+        assert client.post("/transfers", json=invalid_body, headers=headers).status_code == 400
+    assert client.post("/transfers", json=body, headers=headers).status_code == 200
+    assert client.post("/transfers", json=invalid_bodies[0], headers=headers).status_code == 400
+    assert_balances(client, body, 300, 200)
+
+
+@pytest.mark.parametrize("key", ["", "two words", "x" * 129])
+def test_invalid_idempotency_key(wallet, key):
+    client, database = wallet
+    response = client.post("/accounts", json={}, headers={"Idempotency-Key": key})
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_REQUEST"
+    with closing(connect(database)) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM accounts").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM idempotency_requests").fetchone() == (0,)
+
+
+def test_transfer_refusal_replays_after_deposit(wallet):
+    client, _ = wallet
+    body = transfer_body(client, 600)
+    headers = {"Idempotency-Key": "refused"}
+    original = client.post("/transfers", json=body, headers=headers)
+    assert original.status_code == 409
+    assert original.json()["error"]["code"] == "INSUFFICIENT_FUNDS"
+    source = body["from_account_id"]
+    assert client.post(f"/accounts/{source}/deposits", json={"amount_paise": 100}).status_code == 200
+    replay = client.post("/transfers", json=body, headers=headers)
+    assert replay.status_code == original.status_code
+    assert replay.json() == original.json()
+    assert client.post(
+        "/transfers", json=body, headers={"Idempotency-Key": "new-transfer"}
+    ).status_code == 200
+    assert_balances(client, body, 0, 600)
+
+
+def test_simultaneous_transfers_with_same_key_apply_once(wallet):
+    client, database = wallet
+    body = transfer_body(client, 200)
+    headers = {"Idempotency-Key": "simultaneous-transfer"}
+    ready = Barrier(2)
+
+    def send_transfer(payload):
+        ready.wait(timeout=5)
+        return client.post("/transfers", json=payload, headers=headers)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(send_transfer, body)
+        second = pool.submit(send_transfer, dict(reversed(list(body.items()))))
+        original, replay = first.result(timeout=15), second.result(timeout=15)
+
+    assert original.status_code == replay.status_code == 200
+    assert original.json() == replay.json()
+    assert_balances(client, body, 300, 200)
+    with closing(connect(database)) as connection:
+        assert connection.execute("SELECT id FROM transfers").fetchall() == [
+            (original.json()["transfer_id"],)
+        ]
+        assert connection.execute("SELECT COUNT(*) FROM idempotency_requests").fetchone() == (1,)
+
+    source = body["from_account_id"]
+    assert client.post(f"/accounts/{source}/deposits", json={"amount_paise": 50}).status_code == 200
+    later_replay = client.post("/transfers", json=body, headers=headers)
+    assert later_replay.status_code == 200
+    assert later_replay.json() == original.json()
+    assert_balances(client, body, 350, 200)
+
+
+def test_key_storage_failure_rolls_back_transfer(wallet):
+    client, database = wallet
+    body = transfer_body(client, 200)
+    headers = {"Idempotency-Key": "retry-after-failure"}
+    with closing(connect(database)) as connection, connection:
+        connection.execute(
+            "CREATE TRIGGER fail_key_insert BEFORE INSERT ON idempotency_requests "
+            "BEGIN SELECT RAISE(ABORT, 'test key storage failure'); END"
+        )
+
+    response = client.post("/transfers", json=body, headers=headers)
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "INTERNAL_ERROR"
+    assert_balances(client, body, 500, 0)
+    with closing(connect(database)) as connection, connection:
+        assert connection.execute("SELECT COUNT(*) FROM transfers").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM idempotency_requests").fetchone() == (0,)
+        connection.execute("DROP TRIGGER fail_key_insert")
+
+    assert client.post("/transfers", json=body, headers=headers).status_code == 200
+    assert_balances(client, body, 300, 200)

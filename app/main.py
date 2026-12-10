@@ -1,9 +1,11 @@
+import re
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Header
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,6 +27,19 @@ class Transfer(Deposit):
     to_account_id: UUID
 
 
+def idempotency_key(
+    values: Annotated[list[str] | None, Header(alias="Idempotency-Key")] = None,
+) -> str | None:
+    if values is None:
+        return None
+    if len(values) != 1 or re.fullmatch(r"[!-~]{1,128}", values[0]) is None:
+        raise WalletError(400, "INVALID_REQUEST", "The idempotency key is invalid.")
+    return values[0]
+
+
+WriteKey = Annotated[str | None, Depends(idempotency_key)]
+
+
 def error_response(status: int, code: str, message: str):
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}})
 
@@ -42,7 +57,7 @@ def create_app(database: Path = Path("wallet.sqlite3")) -> FastAPI:
 
     @api.exception_handler(WalletError)
     async def wallet_error(_request, error: WalletError):
-        return error_response(error.status, error.code, str(error))
+        return JSONResponse(status_code=error.status, content=error.body())
 
     @api.exception_handler(RequestValidationError)
     async def invalid_request(_request, _error):
@@ -60,16 +75,42 @@ def create_app(database: Path = Path("wallet.sqlite3")) -> FastAPI:
         return error_response(500, "INTERNAL_ERROR", "An unexpected error occurred.")
 
     @api.post("/accounts", status_code=201)
-    def create_account(body: CreateAccount):
-        return wallet.create_account()
+    def create_account(body: CreateAccount, key: WriteKey):
+        status, payload = wallet.execute_write(
+            wallet.create_account,
+            success_status=201,
+            key=key,
+            request_identity={"operation": "create_account", "body": body.model_dump(mode="json")},
+        )
+        return JSONResponse(status_code=status, content=payload)
 
     @api.post("/accounts/{account_id}/deposits")
-    def deposit(account_id: UUID, body: Deposit):
-        return wallet.deposit(str(account_id), body.amount_paise)
+    def deposit(account_id: UUID, body: Deposit, key: WriteKey):
+        account = str(account_id)
+        status, payload = wallet.execute_write(
+            lambda connection: wallet.deposit(connection, account, body.amount_paise),
+            success_status=200,
+            key=key,
+            request_identity={
+                "operation": "deposit",
+                "account_id": account,
+                "body": body.model_dump(mode="json"),
+            },
+        )
+        return JSONResponse(status_code=status, content=payload)
 
     @api.post("/transfers")
-    def transfer(body: Transfer):
-        return wallet.transfer(str(body.from_account_id), str(body.to_account_id), body.amount_paise)
+    def transfer(body: Transfer, key: WriteKey):
+        source, destination = str(body.from_account_id), str(body.to_account_id)
+        if source == destination:
+            raise WalletError(400, "INVALID_REQUEST", "Choose two different accounts.")
+        status, payload = wallet.execute_write(
+            lambda connection: wallet.transfer(connection, source, destination, body.amount_paise),
+            success_status=200,
+            key=key,
+            request_identity={"operation": "transfer", "body": body.model_dump(mode="json")},
+        )
+        return JSONResponse(status_code=status, content=payload)
 
     @api.get("/accounts/{account_id}/balance")
     def balance(account_id: UUID):

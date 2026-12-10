@@ -13,6 +13,12 @@ CREATE TABLE IF NOT EXISTS transfers (
     to_account_id TEXT NOT NULL REFERENCES accounts(id),
     amount_paise INTEGER NOT NULL CHECK (amount_paise > 0)
 );
+CREATE TABLE IF NOT EXISTS idempotency_requests (
+    key_digest TEXT PRIMARY KEY NOT NULL,
+    fingerprint TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    response_json TEXT NOT NULL
+);
 """
 
 
