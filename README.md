@@ -1,44 +1,42 @@
 # safeai-wallet
 
-A small SQLite-backed API for moving money between accounts in whole paise.
+Small wallet API. Accounts hold a balance in paise, money moves between them. FastAPI + SQLite.
 
-## Run and test
+## Run
 
-With Python 3.12 or later and uv installed, run `make run` to listen on `127.0.0.1:8000`. If that port is busy, run `make run PORT=8001`. Run `make test` for the in-process tests.
+Needs Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+
+```sh
+make run            # http://127.0.0.1:8000, or: make run PORT=8001
+make test
+```
 
 ## API
 
-Set `BASE_URL` to the running server. Run the account creation example twice and copy the returned IDs into `SOURCE` and `DESTINATION`.
-
 ```sh
-BASE_URL=http://127.0.0.1:8000
-
-# Create an account
-curl -sS "$BASE_URL/accounts" -H 'Content-Type: application/json' -d '{}'
-
-# Deposit 500 paise
-curl -sS "$BASE_URL/accounts/$SOURCE/deposits" \
-  -H 'Content-Type: application/json' -d '{"amount_paise":500}'
-
-# Transfer 200 paise
-curl -sS "$BASE_URL/transfers" -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: example-transfer-1' \
-  -d "{\"from_account_id\":\"$SOURCE\",\"to_account_id\":\"$DESTINATION\",\"amount_paise\":200}"
-
-# Read the source balance
-curl -sS "$BASE_URL/accounts/$SOURCE/balance"
+curl -X POST localhost:8000/accounts -H 'Content-Type: application/json' -d '{}'
+curl -X POST localhost:8000/accounts/$A/deposits -H 'Content-Type: application/json' -d '{"amount_paise":500}'
+curl -X POST localhost:8000/transfers -H 'Content-Type: application/json' -H 'Idempotency-Key: t1' \
+  -d "{\"from_account_id\":\"$A\",\"to_account_id\":\"$B\",\"amount_paise\":200}"
+curl localhost:8000/accounts/$A/balance
 ```
 
-Deposits and transfers accept JSON integers from 1 to 1,000,000,000 paise. Application errors include an `error.code` and a client-safe `error.message`.
+Amounts are whole paise, 1 to 1,000,000,000. Errors look like `{"error": {"code": "INSUFFICIENT_FUNDS", "message": "..."}}`.
 
-## Design and limits
+## How it works
 
-- SQLite stores accounts, transfer records, and idempotency responses in `wallet.sqlite3`. Transfers check that both accounts exist, then use a conditional debit. The debit, credit, and transfer record commit together under `BEGIN IMMEDIATE`.
-- All three write endpoints accept an optional `Idempotency-Key`. The key and response commit with the write. A matching request replays the original response, a different valid request with the same key returns `409`, and invalid requests leave the key available.
-- SQLite permits one writer at a time. The service has no authentication or deployment configuration. Idempotency records accumulate. The next change would be a retention policy with an explicit retry window.
+- Writes take the SQLite write lock up front (`BEGIN IMMEDIATE`). The debit only runs if the balance covers it (`WHERE balance_paise >= ?`), and the DB also refuses negative balances.
+- Debit, credit and the transfer record commit together, or not at all.
+- `Idempotency-Key` is optional on all writes. It's saved in the same transaction as the money change. Same key + same request replays the first response, refusals included. Same key + different request is a 409. Invalid requests don't use up the key.
+- Data lives in `wallet.sqlite3`, so it survives restarts.
 
-## Verification and stopping point
+## Checked
 
-The core API and all three stretches are complete. Both Make targets were checked from a fresh clone. The in-process restart test reopens the same database and verifies that a keyed transfer replays without moving money again.
+- 22 tests: transfers, validation, idempotency, 8 threads racing for one balance, restart.
+- Broke the transfer on purpose (plain `BEGIN`, read balance, check in Python, then debit). The concurrency test failed every time, with 7 of 8 requests getting `DATABASE_BUSY`. Put it back, tests pass. Details in PROGRESS.md.
 
-The threaded transfer test expects two successes and six insufficient-funds refusals. In three broken runs with plain `BEGIN` and a Python balance check followed by an unconditional debit, it got one success and seven `DATABASE_BUSY` responses each time. The production implementation passed. See [PROGRESS.md](PROGRESS.md) for the test results.
+## Not done
+
+No auth. One writer at a time (SQLite). Idempotency keys never expire.
+
+Next thing I'd change: move to Postgres with row locks so transfers between different accounts don't wait on each other.
